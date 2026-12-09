@@ -45,7 +45,9 @@ export function setupStaticServer(app: Application) {
   }
 
   // 1. 服务静态文件（如果存在对应文件则直接返回）
-  app.use(express.static(distPath));
+  const assets = express.static(distPath);
+  app.use(viteConfig.base || "/", assets);
+  app.use(assets);
 
   // 2. SPA fallback - 所有未处理的请求返回 index.html
   // 到达这里的请求说明：

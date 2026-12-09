@@ -1,4 +1,4 @@
-import { useState, useRef, useCallback } from 'react';
+import { useState, useRef, useCallback, useEffect } from 'react';
 import { inferenceEngine } from '../engine/inference-engine';
 
 type TaskMode = 'chat' | 'summarize' | 'translate' | 'rewrite' | 'classify';
@@ -21,6 +21,7 @@ export default function TextWorkbench() {
   const [mode, setMode] = useState<TaskMode>('chat');
   const [input, setInput] = useState('');
   const [output, setOutput] = useState('');
+  const [metrics, setMetrics] = useState<{ elapsedMs: number; tokensPerSecond?: number }>();
   const [loading, setLoading] = useState(false);
   const [messages, setMessages] = useState<Message[]>([]);
   const [srcLang, setSrcLang] = useState('en');
@@ -28,12 +29,16 @@ export default function TextWorkbench() {
   const abortRef = useRef<AbortController | null>(null);
   const outputRef = useRef<HTMLDivElement>(null);
 
+  useEffect(() => () => abortRef.current?.abort(), []);
+
   const handleGenerate = useCallback(async () => {
     if (!input.trim() || loading) return;
 
     setLoading(true);
     setOutput('');
+    setMetrics(undefined);
     abortRef.current = new AbortController();
+    const signal = abortRef.current.signal;
 
     const userMsg: Message = { role: 'user', content: input, timestamp: Date.now() };
     setMessages(prev => [...prev, userMsg]);
@@ -45,7 +50,8 @@ export default function TextWorkbench() {
         case 'chat': {
           const gen = await inferenceEngine.generate(input, {
             systemPrompt: 'You are a helpful assistant. Be concise and accurate.',
-            signal: abortRef.current.signal,
+            signal,
+            onMetrics: setMetrics,
           });
           for await (const token of gen) {
             result += token;
@@ -56,7 +62,8 @@ export default function TextWorkbench() {
         case 'summarize': {
           const prompt = `Summarize the following text concisely:\n\n${input}`;
           const gen = await inferenceEngine.generate(prompt, {
-            signal: abortRef.current.signal,
+            signal,
+            onMetrics: setMetrics,
           });
           for await (const token of gen) {
             result += token;
@@ -65,14 +72,16 @@ export default function TextWorkbench() {
           break;
         }
         case 'translate': {
-          result = await inferenceEngine.translate(input, srcLang, tgtLang);
+          result = await inferenceEngine.translate(input, srcLang, tgtLang, { signal });
+          signal.throwIfAborted();
           setOutput(result);
           break;
         }
         case 'rewrite': {
           const prompt = `Rewrite the following text to be more clear and professional:\n\n${input}`;
           const gen = await inferenceEngine.generate(prompt, {
-            signal: abortRef.current.signal,
+            signal,
+            onMetrics: setMetrics,
           });
           for await (const token of gen) {
             result += token;
@@ -83,7 +92,8 @@ export default function TextWorkbench() {
         case 'classify': {
           const prompt = `Classify the following text into categories (news, tech, science, sports, entertainment, other). Return only the category name:\n\n${input}`;
           const gen = await inferenceEngine.generate(prompt, {
-            signal: abortRef.current.signal,
+            signal,
+            onMetrics: setMetrics,
           });
           for await (const token of gen) {
             result += token;
@@ -93,11 +103,13 @@ export default function TextWorkbench() {
         }
       }
 
+      signal.throwIfAborted();
       const assistantMsg: Message = { role: 'assistant', content: result, timestamp: Date.now() };
       setMessages(prev => [...prev, assistantMsg]);
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : 'An error occurred';
-      setOutput(`Error: ${errorMsg}`);
+      if (signal.aborted) setOutput(previous => previous || "Stopped.");
+      else setOutput(`Error: ${errorMsg}`);
     } finally {
       setLoading(false);
     }
@@ -105,7 +117,6 @@ export default function TextWorkbench() {
 
   const handleStop = () => {
     abortRef.current?.abort();
-    setLoading(false);
   };
 
   return (
@@ -214,6 +225,12 @@ export default function TextWorkbench() {
               </svg>
             </div>
             <span className="text-sm font-medium text-[#1D1D1F] dark:text-white">Output</span>
+            {metrics && (
+              <span className="text-xs text-[#86868B]">
+                {(metrics.elapsedMs / 1000).toFixed(2)} s
+                {metrics.tokensPerSecond !== undefined && ` · ${metrics.tokensPerSecond.toFixed(1)} tokens/s`}
+              </span>
+            )}
           </div>
           <div
             ref={outputRef}

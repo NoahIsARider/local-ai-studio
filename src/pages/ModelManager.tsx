@@ -53,11 +53,12 @@ export default function ModelManager() {
 
     try {
       const onProgress = (p: ModelLoadProgress) => {
-        const progress = p.status === 'download' ? Math.round(p.progress * 100) : 0;
+        if (p.status !== 'download' || p.total <= 0) return;
+        const progress = Math.min(100, Math.round(p.loaded * 100 / p.total));
         dispatch({ type: 'UPDATE_MODEL', payload: { id: model.id, progress, status: 'downloading' } });
       };
 
-      await inferenceEngine.loadModel(model.name.toLowerCase().includes('phi') ? 'Xenova/Phi-3.5-mini-instruct-onnx' : model.id, model.task, onProgress);
+      await inferenceEngine.loadModel(model.id, model.task, onProgress);
 
       dispatch({
         type: 'UPDATE_MODEL',
@@ -84,16 +85,13 @@ export default function ModelManager() {
     }
   }, [dispatch]);
 
-  const handleClear = useCallback((model: ModelInfo) => {
-    dispatch({ type: 'UPDATE_MODEL', payload: { id: model.id, status: 'not-downloaded', progress: 0 } });
-    if ('caches' in window) {
-      caches.keys().then(keys => {
-        keys.forEach(key => {
-          if (key.includes(model.id)) {
-            caches.delete(key);
-          }
-        });
-      });
+  const handleClear = useCallback(async (model: ModelInfo) => {
+    dispatch({ type: 'UPDATE_MODEL', payload: { id: model.id, status: 'loading' } });
+    try {
+      await inferenceEngine.clearModel(model.id);
+      dispatch({ type: 'UPDATE_MODEL', payload: { id: model.id, status: 'not-downloaded', progress: 0 } });
+    } catch {
+      dispatch({ type: 'UPDATE_MODEL', payload: { id: model.id, status: 'error' } });
     }
   }, [dispatch]);
 
@@ -245,12 +243,12 @@ export default function ModelManager() {
 
               {/* Actions */}
               <div className="flex gap-2 ml-4">
-                {model.status === 'not-downloaded' && (
+                {(model.status === 'not-downloaded' || model.status === 'error') && (
                   <button
                     onClick={() => handleDownload(model)}
                     className="px-4 py-2 text-xs font-medium rounded-xl bg-[#007AFF] text-white btn-press ease-transition"
                   >
-                    Download
+                    {model.status === 'error' ? 'Retry download' : 'Download'}
                   </button>
                 )}
                 {model.status === 'downloaded' && (
@@ -271,7 +269,7 @@ export default function ModelManager() {
                     Active
                   </span>
                 )}
-                {model.status !== 'not-downloaded' && model.status !== 'downloading' && (
+                {model.status !== 'not-downloaded' && model.status !== 'downloading' && model.status !== 'loading' && (
                   <button
                     onClick={() => handleClear(model)}
                     className="px-3 py-2 text-xs font-medium rounded-xl bg-[#FF3B30]/10 text-[#FF3B30] btn-press ease-transition"
