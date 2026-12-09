@@ -62,3 +62,15 @@ React 19 · TypeScript · Vite 7 · Tailwind CSS v4 · Express (dev server only)
 ## 📄 License
 
 MIT
+
+### Local model resources
+
+Model loading, inference, and cache clearing share a queue so large local
+jobs do not compete for inference memory. Text generation can stop while
+queued or while a supported backend is generating. The workbench shows
+elapsed time, with token throughput where the backend exposes token counts.
+
+The engine uses a supported Chrome built-in model when available. For
+downloaded models, it prefers WebGPU and falls back to WebAssembly when
+loading fails. **Retry download** uses any files already cached. **Clear**
+disposes the loaded model and removes its cached files.
