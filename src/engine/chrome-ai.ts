@@ -7,25 +7,22 @@ export interface ChromeAICapabilities {
   rewriterAPI: boolean;
 }
 
+function backend(modern: string, legacy: string): unknown {
+  const globals = globalThis as Record<string, unknown>;
+  const ai = globals.ai as Record<string, unknown> | undefined;
+  return globals[modern] ?? ai?.[legacy];
+}
+
 export async function detectChromeAI(): Promise<ChromeAICapabilities> {
-  const ai = (globalThis as Record<string, unknown>).ai as Record<string, unknown> | undefined;
-
-  if (!ai) {
-    return {
-      available: false,
-      promptAPI: false,
-      summarizerAPI: false,
-      translatorAPI: false,
-      writerAPI: false,
-      rewriterAPI: false,
-    };
-  }
-
-  const hasLanguageModel = typeof ai.languageModel !== 'undefined';
-  const hasSummarizer = typeof ai.summarizer !== 'undefined';
-  const hasTranslator = typeof ai.translator !== 'undefined';
-  const hasWriter = typeof ai.writer !== 'undefined';
-  const hasRewriter = typeof ai.rewriter !== 'undefined';
+  const languageModel = backend('LanguageModel', 'languageModel') as {
+    availability?: () => Promise<string>;
+  } | undefined;
+  const availability = await languageModel?.availability?.().catch(() => 'unavailable');
+  const hasLanguageModel = !!languageModel && availability !== 'unavailable';
+  const hasSummarizer = !!backend('Summarizer', 'summarizer');
+  const hasTranslator = !!backend('Translator', 'translator');
+  const hasWriter = !!backend('Writer', 'writer');
+  const hasRewriter = !!backend('Rewriter', 'rewriter');
 
   return {
     available: hasLanguageModel || hasSummarizer || hasTranslator,
@@ -39,37 +36,37 @@ export async function detectChromeAI(): Promise<ChromeAICapabilities> {
 
 export async function chromeAIGenerate(
   prompt: string,
-  options: { systemPrompt?: string; temperature?: number; topK?: number } = {}
+  options: { systemPrompt?: string; temperature?: number; topK?: number; signal?: AbortSignal } = {}
 ): Promise<AsyncGenerator<string>> {
-  const ai = (globalThis as Record<string, unknown>).ai as Record<string, unknown> | undefined;
-  if (!ai || typeof ai.languageModel === 'undefined') {
-    throw new Error('Chrome Prompt API not available');
-  }
-
-  const languageModel = ai.languageModel as {
+  const languageModel = backend('LanguageModel', 'languageModel') as {
     create: (config: Record<string, unknown>) => Promise<{
       prompt: (input: string) => Promise<string>;
-      promptStreaming: (input: string) => ReadableStream<string>;
+      promptStreaming: (input: string, options?: { signal?: AbortSignal }) => ReadableStream<string>;
       destroy: () => void;
     }>;
   };
 
+  if (!languageModel) throw new Error('Chrome Prompt API not available');
+  const modern = 'LanguageModel' in globalThis;
+  const systemPrompt = options.systemPrompt || 'You are a helpful assistant.';
   const session = await languageModel.create({
-    systemPrompt: options.systemPrompt || 'You are a helpful assistant.',
+    ...(modern ? { initialPrompts: [{ role: 'system', content: systemPrompt }] } : { systemPrompt }),
     temperature: options.temperature ?? 0.7,
     topK: options.topK ?? 3,
+    signal: options.signal,
   });
 
   async function* generate(): AsyncGenerator<string> {
     try {
-      const stream = session.promptStreaming(prompt);
+      const stream = session.promptStreaming(prompt, { signal: options.signal });
       const reader = stream.getReader();
       let lastText = '';
 
       while (true) {
         const { done, value } = await reader.read();
+        options.signal?.throwIfAborted();
         if (done) break;
-        const newTokens = value.slice(lastText.length);
+        const newTokens = modern ? value : value.slice(lastText.length);
         if (newTokens) yield newTokens;
         lastText = value;
       }
@@ -85,18 +82,14 @@ export async function chromeAISummarize(
   text: string,
   _options: { type?: 'brief' | 'tldr' | 'key-points' | 'headline' } = {}
 ): Promise<string> {
-  const ai = (globalThis as Record<string, unknown>).ai as Record<string, unknown> | undefined;
-  if (!ai || typeof ai.summarizer === 'undefined') {
-    throw new Error('Chrome Summarizer API not available');
-  }
-
-  const summarizer = ai.summarizer as {
+  const summarizer = backend('Summarizer', 'summarizer') as {
     create: (config: Record<string, unknown>) => Promise<{
       summarize: (input: string) => Promise<string>;
       destroy: () => void;
     }>;
   };
 
+  if (!summarizer) throw new Error('Chrome Summarizer API not available');
   const session = await summarizer.create({
     type: 'key-points',
     format: 'plain-text',
@@ -114,27 +107,25 @@ export async function chromeAISummarize(
 export async function chromeAITranslate(
   text: string,
   srcLang: string,
-  tgtLang: string
+  tgtLang: string,
+  signal?: AbortSignal
 ): Promise<string> {
-  const ai = (globalThis as Record<string, unknown>).ai as Record<string, unknown> | undefined;
-  if (!ai || typeof ai.translator === 'undefined') {
-    throw new Error('Chrome Translator API not available');
-  }
-
-  const translator = ai.translator as {
+  const translator = backend('Translator', 'translator') as {
     create: (config: Record<string, unknown>) => Promise<{
-      translate: (input: string) => Promise<string>;
+      translate: (input: string, options?: { signal?: AbortSignal }) => Promise<string>;
       destroy: () => void;
     }>;
   };
 
+  if (!translator) throw new Error('Chrome Translator API not available');
   const session = await translator.create({
+    signal,
     sourceLanguage: srcLang,
     targetLanguage: tgtLang,
   });
 
   try {
-    const result = await session.translate(text);
+    const result = await session.translate(text, { signal });
     return result;
   } finally {
     session.destroy();

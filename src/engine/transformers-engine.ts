@@ -3,12 +3,22 @@ import type { ModelLoadProgress } from './types';
 type ProgressCallback = (progress: ModelLoadProgress) => void;
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-let pipelineInstance: Record<string, any> = {};
-let envConfigured = false;
+const pipelineInstance: Record<string, any> = Object.create(null);
 
-function configureEnv() {
-  if (envConfigured) return;
-  envConfigured = true;
+const wasmTextRepository = 'onnx-community/SmolLM2-135M-Instruct-ONNX';
+
+const repositories: Record<string, string> = {
+  'llm-small': 'onnx-community/Phi-3.5-mini-instruct-onnx-web',
+  summarizer: 'Xenova/distilbart-cnn-6-6',
+  translator: 'Xenova/m2m100_418M',
+  'whisper-tiny': 'Xenova/whisper-tiny.en',
+  'whisper-small': 'Xenova/whisper-small',
+  'vit-base': 'Xenova/vit-base-patch16-224',
+  embedding: 'Xenova/all-MiniLM-L6-v2',
+};
+
+function repositoryFor(modelId: string): string {
+  return Object.prototype.hasOwnProperty.call(repositories, modelId) ? repositories[modelId] : modelId;
 }
 
 export async function loadTransformersPipeline(
@@ -16,8 +26,6 @@ export async function loadTransformersPipeline(
   task: string,
   onProgress?: ProgressCallback
 ): Promise<unknown> {
-  configureEnv();
-
   if (pipelineInstance[modelId]) {
     return pipelineInstance[modelId];
   }
@@ -48,56 +56,95 @@ export async function loadTransformersPipeline(
         progress: p.progress || 0,
         loaded: p.loaded || 0,
         total: p.total || 0,
-        status: p.status || 'download',
+        status: p.status === 'progress' ? 'download' : p.status,
       });
     }
   };
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const pipe = await pipeline(task as any, modelId, {
-    device: 'webgpu',
-    dtype: 'q4',
-    progress_callback: progressHandler,
-  });
+  const load = (device: 'webgpu' | 'wasm') => {
+    const fallback = modelId === 'llm-small' && device === 'wasm';
+    const repository = fallback ? wasmTextRepository : repositoryFor(modelId);
+    const dtype = modelId === 'llm-small' && device === 'webgpu'
+      ? 'q4f16'
+      : task === 'text-generation' ? 'q4' : 'q8';
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    return pipeline(task as any, repository, { device, dtype, progress_callback: progressHandler });
+  };
+
+  const gpu = typeof navigator !== 'undefined' && (navigator as Navigator & {
+    gpu?: { requestAdapter(): Promise<unknown> };
+  }).gpu;
+  const adapter = gpu ? await gpu.requestAdapter().catch(() => null) : null;
+  let pipe;
+  if (adapter) {
+    try {
+      pipe = await load('webgpu');
+    } catch {
+      pipe = await load('wasm');
+    }
+  } else {
+    pipe = await load('wasm');
+  }
 
   pipelineInstance[modelId] = pipe;
   return pipe;
 }
 
-export async function runTextGeneration(
+export async function* runTextGeneration(
   modelId: string,
   prompt: string,
-  options: { maxTokens?: number; temperature?: number; signal?: AbortSignal } = {}
-): Promise<AsyncGenerator<string>> {
-  const { maxTokens = 512, temperature = 0.7 } = options;
-
+  options: {
+    maxTokens?: number;
+    temperature?: number;
+    signal?: AbortSignal;
+    onTokenCount?: (count: number) => void;
+  } = {}
+): AsyncGenerator<string> {
+  const { maxTokens = 512, temperature = 0.7, signal } = options;
   const pipe = pipelineInstance[modelId];
-  if (!pipe) {
-    throw new Error(`Model ${modelId} not loaded`);
-  }
+  if (!pipe) throw new Error(`Model ${modelId} not loaded`);
 
-  async function* generate(): AsyncGenerator<string> {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const output = await pipe(prompt, {
-      max_new_tokens: maxTokens,
-      temperature,
-      do_sample: temperature > 0,
-      num_return_sequences: 1,
+  signal?.throwIfAborted();
+  const { InterruptableStoppingCriteria, TextStreamer } = await import('@huggingface/transformers');
+  signal?.throwIfAborted();
+  const stopping = new InterruptableStoppingCriteria();
+  const stop = () => stopping.interrupt();
+  signal?.addEventListener('abort', stop, { once: true });
+  let reader: ReadableStreamDefaultReader<string> | undefined;
+  let inference: Promise<unknown> | undefined;
+  try {
+    const stream = new ReadableStream<string>({
+      start(controller) {
+        const streamer = new TextStreamer(pipe.tokenizer, {
+          skip_prompt: true,
+          skip_special_tokens: true,
+          callback_function: (text) => {
+            if (!signal?.aborted) controller.enqueue(text);
+          },
+          token_callback_function: (tokens) => options.onTokenCount?.(tokens.length),
+        });
+        inference = Promise.resolve().then(() => pipe(prompt, {
+          max_new_tokens: maxTokens,
+          temperature,
+          do_sample: temperature > 0,
+          streamer,
+          stopping_criteria: [stopping],
+        })).then(() => controller.close(), (error: unknown) => controller.error(error));
+      },
     });
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const result = output as any[];
-    const text = result?.[0]?.generated_text || result?.[0]?.output_text || '';
-
-    const words = text.split(/(?<=\s)/);
-    for (const word of words) {
-      if (options.signal?.aborted) break;
-      yield word;
-      await new Promise(r => setTimeout(r, 20));
+    reader = stream.getReader();
+    while (true) {
+      const { done, value } = await reader.read();
+      signal?.throwIfAborted();
+      if (done) break;
+      yield value;
     }
+  } finally {
+    signal?.removeEventListener('abort', stop);
+    stop();
+    await inference;
+    reader?.releaseLock();
   }
-
-  return generate();
 }
 
 export async function runSummarization(
@@ -213,6 +260,22 @@ export function getLoadedModels(): string[] {
   return Object.keys(pipelineInstance);
 }
 
-export function unloadModel(modelId: string): void {
+export async function unloadModel(modelId: string): Promise<void> {
+  const pipe = pipelineInstance[modelId];
+  if (!pipe) return;
+  await pipe.dispose();
   delete pipelineInstance[modelId];
+}
+
+export async function clearModelCache(modelId: string): Promise<void> {
+  await unloadModel(modelId);
+  if (typeof caches === 'undefined' || !(await caches.has('transformers-cache'))) return;
+
+  const cache = await caches.open('transformers-cache');
+  const prefixes = [`/${repositoryFor(modelId)}/`];
+  if (modelId === 'llm-small') prefixes.push(`/${wasmTextRepository}/`);
+  for (const request of await cache.keys()) {
+    const pathname = new URL(request.url).pathname;
+    if (prefixes.some((prefix) => pathname.startsWith(prefix))) await cache.delete(request);
+  }
 }

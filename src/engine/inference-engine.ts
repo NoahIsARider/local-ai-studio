@@ -8,11 +8,16 @@ import {
   runImageClassification,
   runEmbedding,
   isModelLoaded,
+  clearModelCache,
 } from './transformers-engine';
 import type { ChromeAICapabilities } from './chrome-ai';
+import { InferenceQueue } from './inference-queue';
 import type { ModelLoadProgress } from './types';
 
 export class InferenceEngine {
+  private readonly queue = new InferenceQueue();
+  private initialization?: Promise<void>;
+
   private chromeAI: ChromeAICapabilities = {
     available: false,
     promptAPI: false,
@@ -22,8 +27,10 @@ export class InferenceEngine {
     rewriterAPI: false,
   };
 
-  async initialize(): Promise<void> {
-    this.chromeAI = await detectChromeAI();
+  initialize(): Promise<void> {
+    return this.initialization ??= detectChromeAI().then((capabilities) => {
+      this.chromeAI = capabilities;
+    });
   }
 
   getChromeAICapabilities(): ChromeAICapabilities {
@@ -35,60 +42,84 @@ export class InferenceEngine {
     task: string,
     onProgress?: (p: ModelLoadProgress) => void
   ): Promise<void> {
-    await loadTransformersPipeline(modelId, task, onProgress);
+    await this.queue.run(() => loadTransformersPipeline(modelId, task, onProgress));
   }
 
   async *generate(
     prompt: string,
-    options: { modelId?: string; systemPrompt?: string; temperature?: number; signal?: AbortSignal } = {}
+    options: {
+      modelId?: string;
+      systemPrompt?: string;
+      temperature?: number;
+      signal?: AbortSignal;
+      onMetrics?: (metrics: { elapsedMs: number; tokensPerSecond?: number }) => void;
+    } = {}
   ): AsyncGenerator<string> {
-    if (this.chromeAI.promptAPI) {
-      const gen = await chromeAIGenerate(prompt, { systemPrompt: options.systemPrompt, temperature: options.temperature });
-      yield* gen;
-      return;
+    await this.initialize();
+    const release = await this.queue.acquire(options.signal);
+    const start = performance.now();
+    let generatedTokens = 0;
+    try {
+      options.signal?.throwIfAborted();
+      if (!options.modelId && this.chromeAI.promptAPI) {
+        yield* await chromeAIGenerate(prompt, options);
+      } else {
+        const modelId = options.modelId || 'llm-small';
+        if (!isModelLoaded(modelId)) {
+          throw new Error(`Model ${modelId} not loaded. Please download and load it first.`);
+        }
+        yield* runTextGeneration(modelId, prompt, {
+          ...options,
+          onTokenCount: (count) => { generatedTokens += count; },
+        });
+      }
+      const elapsedMs = performance.now() - start;
+      options.onMetrics?.({
+        elapsedMs,
+        tokensPerSecond: generatedTokens && elapsedMs > 0
+          ? generatedTokens * 1000 / elapsedMs : undefined,
+      });
+    } finally {
+      release();
     }
+  }
 
-    const modelId = options.modelId || 'llm-small';
-    if (!isModelLoaded(modelId)) {
-      throw new Error(`Model ${modelId} not loaded. Please download and load it first.`);
-    }
-    const gen = await runTextGeneration(modelId, prompt, {
-      temperature: options.temperature,
-      signal: options.signal,
-    });
-    yield* gen;
+  clearModel(modelId: string): Promise<void> {
+    return this.queue.run(() => clearModelCache(modelId));
   }
 
   async summarize(
     text: string,
     options: { modelId?: string } = {}
   ): Promise<string> {
-    if (this.chromeAI.summarizerAPI) {
-      return chromeAISummarize(text);
+    await this.initialize();
+    if (this.chromeAI.summarizerAPI && !options.modelId) {
+      return this.queue.run(() => chromeAISummarize(text));
     }
 
     const modelId = options.modelId || 'summarizer';
     if (!isModelLoaded(modelId)) {
       throw new Error(`Model ${modelId} not loaded. Please download and load it first.`);
     }
-    return runSummarization(modelId, text);
+    return this.queue.run(() => runSummarization(modelId, text));
   }
 
   async translate(
     text: string,
     srcLang: string,
     tgtLang: string,
-    options: { modelId?: string } = {}
+    options: { modelId?: string; signal?: AbortSignal } = {}
   ): Promise<string> {
-    if (this.chromeAI.translatorAPI) {
-      return chromeAITranslate(text, srcLang, tgtLang);
+    await this.initialize();
+    if (this.chromeAI.translatorAPI && !options.modelId) {
+      return this.queue.run(() => chromeAITranslate(text, srcLang, tgtLang, options.signal), options.signal);
     }
 
     const modelId = options.modelId || 'translator';
     if (!isModelLoaded(modelId)) {
       throw new Error(`Model ${modelId} not loaded. Please download and load it first.`);
     }
-    return runTranslation(modelId, text, srcLang, tgtLang);
+    return this.queue.run(() => runTranslation(modelId, text, srcLang, tgtLang), options.signal);
   }
 
   async transcribe(
@@ -99,7 +130,7 @@ export class InferenceEngine {
     if (!isModelLoaded(modelId)) {
       throw new Error(`Model ${modelId} not loaded. Please download and load it first.`);
     }
-    return runTranscription(modelId, audio);
+    return this.queue.run(() => runTranscription(modelId, audio));
   }
 
   async classifyImage(
@@ -110,7 +141,7 @@ export class InferenceEngine {
     if (!isModelLoaded(modelId)) {
       throw new Error(`Model ${modelId} not loaded. Please download and load it first.`);
     }
-    return runImageClassification(modelId, image);
+    return this.queue.run(() => runImageClassification(modelId, image));
   }
 
   async embed(
@@ -121,7 +152,7 @@ export class InferenceEngine {
     if (!isModelLoaded(modelId)) {
       throw new Error(`Model ${modelId} not loaded. Please download and load it first.`);
     }
-    return runEmbedding(modelId, texts);
+    return this.queue.run(() => runEmbedding(modelId, texts));
   }
 
   isModelLoaded(modelId: string): boolean {
