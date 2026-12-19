@@ -36,7 +36,7 @@ type Action =
   | { type: 'TOGGLE_SIDEBAR' };
 
 const initialModels: ModelInfo[] = [
-  { id: 'llm-small', name: 'Phi-3.5 Mini (Q4)', task: 'text-generation', size: '2.2 GB', sizeBytes: 2.2e9, status: 'not-downloaded', progress: 0, backend: 'transformers' },
+  { id: 'llm-small', name: 'Phi-3.5 Mini / SmolLM2 fallback', task: 'text-generation', size: 'Up to 2.2 GB', sizeBytes: 2.2e9, status: 'not-downloaded', progress: 0, backend: 'transformers' },
   { id: 'summarizer', name: 'BART CNN Summarization', task: 'summarization', size: '420 MB', sizeBytes: 420e6, status: 'not-downloaded', progress: 0, backend: 'transformers' },
   { id: 'translator', name: 'M2M-100 (418M)', task: 'translation', size: '2.4 GB', sizeBytes: 2.4e9, status: 'not-downloaded', progress: 0, backend: 'transformers' },
   { id: 'whisper-tiny', name: 'Whisper Tiny (EN)', task: 'automatic-speech-recognition', size: '75 MB', sizeBytes: 75e6, status: 'not-downloaded', progress: 0, backend: 'transformers' },

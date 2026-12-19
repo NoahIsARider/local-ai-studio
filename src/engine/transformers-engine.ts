@@ -5,6 +5,8 @@ type ProgressCallback = (progress: ModelLoadProgress) => void;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const pipelineInstance: Record<string, any> = Object.create(null);
 
+const wasmTextRepository = 'onnx-community/SmolLM2-135M-Instruct-ONNX';
+
 const repositories: Record<string, string> = {
   'llm-small': 'onnx-community/Phi-3.5-mini-instruct-onnx-web',
   summarizer: 'Xenova/distilbart-cnn-6-6',
@@ -59,17 +61,22 @@ export async function loadTransformersPipeline(
     }
   };
 
-  const repository = repositoryFor(modelId);
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const load = (device: 'webgpu' | 'wasm') => pipeline(task as any, repository, {
-    device,
-    dtype: task === 'text-generation' ? 'q4' : 'q8',
-    progress_callback: progressHandler,
-  });
+  const load = (device: 'webgpu' | 'wasm') => {
+    const fallback = modelId === 'llm-small' && device === 'wasm';
+    const repository = fallback ? wasmTextRepository : repositoryFor(modelId);
+    const dtype = modelId === 'llm-small' && device === 'webgpu'
+      ? 'q4f16'
+      : task === 'text-generation' ? 'q4' : 'q8';
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    return pipeline(task as any, repository, { device, dtype, progress_callback: progressHandler });
+  };
 
+  const gpu = typeof navigator !== 'undefined' && (navigator as Navigator & {
+    gpu?: { requestAdapter(): Promise<unknown> };
+  }).gpu;
+  const adapter = gpu ? await gpu.requestAdapter().catch(() => null) : null;
   let pipe;
-  const gpu = typeof navigator !== 'undefined' && 'gpu' in navigator;
-  if (gpu) {
+  if (adapter) {
     try {
       pipe = await load('webgpu');
     } catch {
@@ -265,8 +272,10 @@ export async function clearModelCache(modelId: string): Promise<void> {
   if (typeof caches === 'undefined' || !(await caches.has('transformers-cache'))) return;
 
   const cache = await caches.open('transformers-cache');
-  const prefix = '/' + repositoryFor(modelId) + '/';
+  const prefixes = [`/${repositoryFor(modelId)}/`];
+  if (modelId === 'llm-small') prefixes.push(`/${wasmTextRepository}/`);
   for (const request of await cache.keys()) {
-    if (new URL(request.url).pathname.startsWith(prefix)) await cache.delete(request);
+    const pathname = new URL(request.url).pathname;
+    if (prefixes.some((prefix) => pathname.startsWith(prefix))) await cache.delete(request);
   }
 }

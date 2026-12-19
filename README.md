@@ -74,3 +74,6 @@ The engine uses a supported Chrome built-in model when available. For
 downloaded models, it prefers WebGPU and falls back to WebAssembly when
 loading fails. **Retry download** uses any files already cached. **Clear**
 disposes the loaded model and removes its cached files.
+
+The default text model uses Phi-3.5 Mini with WebGPU and SmolLM2-135M
+when the browser falls back to WASM. Clear removes files for both variants.
